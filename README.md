@@ -53,6 +53,8 @@ The layout follows the surrounding `Directionality`, including RTL. Focus an ite
 
 The widget handles one horizontal sequence wrapping onto multiple rows. It does not automatically scroll a surrounding scrollable, and pan gestures may compete with scrolling; use drag handles when needed. It is not a free-form 2D grid. Item layout changes can move the wrap during a drag, so constrain asynchronously sized content.
 
+The wrap lays out every item; it is not a virtualized list. Drag feedback moves independently of the item tree, and hit-test geometry is reused until layout changes. For expensive items, provide a lightweight `feedbackBuilder` and give images a suitable decoded size.
+
 ## Examples and development
 
 The `example/` app includes word sorting, RTL chips, icon cards with handles, and image thumbnails. From `example/`, run `flutter pub get` and `flutter run`; Android and web scaffolding is included.
@@ -63,3 +65,13 @@ dart format .
 flutter analyze
 flutter test
 ```
+
+To run the synthetic frame-timing benchmark on an unlocked device, from `example/`:
+
+```sh
+flutter drive --profile -d <device-id> \
+  --driver=test_driver/integration_test.dart \
+  --target=integration_test/drag_performance_test.dart
+```
+
+It logs UI and raster frame timings for 20, 100 and 300 items. Compare runs on the same device and configuration; these synthetic numbers do not guarantee smoothness for every item builder or application.

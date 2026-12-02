@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 /// The visual role of an item being built.
@@ -64,9 +64,13 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
   late List<T> _items;
   late List<Object> _inputIds;
   Object? _dragId;
-  Offset _dragPosition = Offset.zero;
+  final _dragPosition = ValueNotifier<Offset>(Offset.zero);
   Offset _grabOffset = Offset.zero;
   Size _dragSize = Size.zero;
+  bool _geometryDirty = true;
+  List<_GeometryRow>? _geometryRows;
+  Map<Object, Offset>? _pendingAnimations;
+  Offset _paddingOffset = Offset.zero;
 
   List<Object> _ids(List<T> items) => items.map(widget.itemId).toList();
 
@@ -98,6 +102,7 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
     final incoming = _ids(widget.items);
     _validate(incoming);
     final current = _ids(_items);
+    _geometryDirty = true;
     if (!_same(incoming, _inputIds) ||
         (!identical(oldWidget.items, widget.items) &&
             !_same(incoming, current))) {
@@ -115,6 +120,30 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
     if (!widget.enabled) _dragId = null;
     final active = incoming.toSet();
     _tileKeys.removeWhere((id, _) => !active.contains(id));
+  }
+
+  @override
+  void dispose() {
+    _dragPosition.dispose();
+    super.dispose();
+  }
+
+  void _markGeometryDirty() {
+    _geometryDirty = true;
+    final oldPositions = _pendingAnimations;
+    _pendingAnimations = null;
+    if (oldPositions == null) return;
+    for (final entry in oldPositions.entries) {
+      if (entry.key == _dragId) continue;
+      final renderObject = _tileKeys[entry.key]?.currentContext
+          ?.findRenderObject();
+      final parentData = renderObject?.parentData;
+      if (parentData is WrapParentData) {
+        _tileKeys[entry.key]?.currentState?.animateFrom(
+          entry.value - (_paddingOffset + parentData.offset),
+        );
+      }
+    }
   }
 
   RenderBox? get _board {
@@ -137,11 +166,12 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
     if (rect == null || board == null) return;
     final position = board.globalToLocal(details.globalPosition);
     final item = _items.firstWhere((item) => widget.itemId(item) == id);
+    _dragPosition.value = rect.topLeft;
+    _geometryDirty = true;
     setState(() {
       _dragId = id;
       _dragSize = rect.size;
       _grabOffset = position - rect.topLeft;
-      _dragPosition = rect.topLeft;
     });
     widget.onDragStart?.call(item);
   }
@@ -154,54 +184,56 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
     final center = position + Offset(_dragSize.width / 2, _dragSize.height / 2);
     final oldIndex = _items.indexWhere((item) => widget.itemId(item) == id);
     if (oldIndex < 0) return;
-    final remaining = List<T>.of(_items)..removeAt(oldIndex);
-    final index = _insertionIndex(remaining, center);
+    final index = _insertionIndex(center, oldIndex);
     final oldRects = index != oldIndex ? _captureRects() : null;
-    setState(() {
-      _dragPosition = position;
-      if (index != oldIndex) {
+    _dragPosition.value = position;
+    if (index != oldIndex) {
+      _geometryDirty = true;
+      setState(() {
         final moved = _items.removeAt(oldIndex);
         _items.insert(index, moved);
-      }
-    });
-    if (index != oldIndex) {
+      });
       _animateFrom(oldRects!);
       widget.onReorder(List.unmodifiable(_items));
     }
   }
 
-  int _insertionIndex(List<T> remaining, Offset center) {
-    if (remaining.isEmpty) return 0;
-    final rows = <List<T>>[];
-    for (final item in remaining) {
-      final rect = _rect(widget.itemId(item));
-      if (rect == null) {
-        return _items.indexWhere((e) => widget.itemId(e) == _dragId);
+  List<_GeometryRow>? _buildGeometry() {
+    final rows = <_GeometryRow>[];
+    var index = 0;
+    for (final item in _items) {
+      final id = widget.itemId(item);
+      if (id == _dragId) continue;
+      final rect = _rect(id);
+      if (rect == null) return null;
+      if (rows.isEmpty || (rows.last.top - rect.top).abs() > 1) {
+        rows.add(_GeometryRow(rect.top, rect.bottom, index));
       }
-      if (rows.isEmpty ||
-          (_rect(widget.itemId(rows.last.first))!.top - rect.top).abs() > 1) {
-        rows.add([]);
-      }
-      rows.last.add(item);
+      final row = rows.last;
+      if (rect.bottom > row.bottom) row.bottom = rect.bottom;
+      row.midpoints.add(rect.center.dx);
+      index++;
     }
+    _geometryDirty = false;
+    return _geometryRows = rows;
+  }
+
+  int _insertionIndex(Offset center, int oldIndex) {
+    final rows = _geometryDirty ? _buildGeometry() : _geometryRows;
+    if (rows == null) return oldIndex;
+    if (rows.isEmpty) return 0;
     var closest = rows.first;
     var distance = double.infinity;
     for (final row in rows) {
-      final rects = row.map((item) => _rect(widget.itemId(item))!).toList();
-      final top = rects.map((rect) => rect.top).reduce((a, b) => a < b ? a : b);
-      final bottom = rects
-          .map((rect) => rect.bottom)
-          .reduce((a, b) => a > b ? a : b);
-      final d = (center.dy - (top + bottom) / 2).abs();
+      final d = (center.dy - (row.top + row.bottom) / 2).abs();
       if (d < distance) {
         distance = d;
         closest = row;
       }
     }
-    var index = remaining.indexOf(closest.first);
+    var index = closest.startIndex;
     final rtl = Directionality.of(context) == TextDirection.rtl;
-    for (final item in closest) {
-      final midpoint = _rect(widget.itemId(item))!.center.dx;
+    for (final midpoint in closest.midpoints) {
       if (rtl ? center.dx > midpoint : center.dx < midpoint) return index;
       index++;
     }
@@ -211,29 +243,24 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
   Map<Object, Offset> _captureRects() => {
     for (final item in _items)
       if (_rect(widget.itemId(item)) case final rect?)
-        widget.itemId(item): rect.topLeft,
+        widget.itemId(item):
+            rect.topLeft +
+            (_tileKeys[widget.itemId(item)]?.currentState?.visualOffset ??
+                Offset.zero),
   };
 
   void _animateFrom(Map<Object, Offset> oldPositions) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      for (final entry in oldPositions.entries) {
-        if (entry.key == _dragId) continue;
-        final newRect = _rect(entry.key);
-        if (newRect != null) {
-          _tileKeys[entry.key]?.currentState?.animateFrom(
-            entry.value - newRect.topLeft,
-          );
-        }
-      }
-    });
+    _pendingAnimations = oldPositions;
   }
 
   void _end() {
     final id = _dragId;
     if (id == null) return;
     final item = _items.firstWhere((item) => widget.itemId(item) == id);
-    setState(() => _dragId = null);
+    setState(() {
+      _dragId = null;
+      _geometryDirty = true;
+    });
     widget.onDragEnd?.call(item);
   }
 
@@ -260,6 +287,7 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
   @override
   Widget build(BuildContext context) {
     final rtl = Directionality.of(context) == TextDirection.rtl;
+    _paddingOffset = widget.padding.resolve(Directionality.of(context)).topLeft;
     return LayoutBuilder(
       builder: (context, constraints) {
         assert(
@@ -275,37 +303,47 @@ class _DragSortableWrapState<T> extends State<DragSortableWrap<T>> {
             children: [
               Padding(
                 padding: widget.padding,
-                child: Wrap(
-                  spacing: widget.spacing,
-                  runSpacing: widget.runSpacing,
-                  children: [for (final item in _items) _buildItem(item, rtl)],
+                child: _LayoutObserver(
+                  onLayout: _markGeometryDirty,
+                  child: Wrap(
+                    spacing: widget.spacing,
+                    runSpacing: widget.runSpacing,
+                    children: [
+                      for (final item in _items) _buildItem(item, rtl),
+                    ],
+                  ),
                 ),
               ),
               if (dragging != null)
                 Positioned(
-                  left: _dragPosition.dx,
-                  top: _dragPosition.dy,
+                  left: 0,
+                  top: 0,
                   width: _dragSize.width,
                   height: _dragSize.height,
-                  child: IgnorePointer(
-                    child: ExcludeSemantics(
-                      child: _HandleScope(
-                        wrap: (child) => child,
-                        child: Builder(
-                          builder: (context) {
-                            final item = _items.firstWhere(
-                              (item) => widget.itemId(item) == dragging,
-                            );
-                            return widget.feedbackBuilder?.call(
-                                  context,
-                                  item,
-                                ) ??
-                                widget.itemBuilder(
-                                  context,
-                                  item,
-                                  SortableItemState.dragging,
-                                );
-                          },
+                  child: ValueListenableBuilder<Offset>(
+                    valueListenable: _dragPosition,
+                    builder: (context, position, child) =>
+                        Transform.translate(offset: position, child: child),
+                    child: IgnorePointer(
+                      child: ExcludeSemantics(
+                        child: _HandleScope(
+                          wrap: (child) => child,
+                          child: Builder(
+                            builder: (context) {
+                              final item = _items.firstWhere(
+                                (item) => widget.itemId(item) == dragging,
+                              );
+                              return widget.feedbackBuilder?.call(
+                                    context,
+                                    item,
+                                  ) ??
+                                  widget.itemBuilder(
+                                    context,
+                                    item,
+                                    SortableItemState.dragging,
+                                  );
+                            },
+                          ),
                         ),
                       ),
                     ),
@@ -397,6 +435,43 @@ class _MoveIntent extends Intent {
   final bool horizontal;
 }
 
+class _GeometryRow {
+  _GeometryRow(this.top, this.bottom, this.startIndex);
+
+  final double top;
+  double bottom;
+  final int startIndex;
+  final midpoints = <double>[];
+}
+
+class _LayoutObserver extends SingleChildRenderObjectWidget {
+  const _LayoutObserver({required this.onLayout, required super.child});
+  final VoidCallback onLayout;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderLayoutObserver(onLayout);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderLayoutObserver renderObject,
+  ) {
+    renderObject.onLayout = onLayout;
+  }
+}
+
+class _RenderLayoutObserver extends RenderProxyBox {
+  _RenderLayoutObserver(this.onLayout);
+  VoidCallback onLayout;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    onLayout();
+  }
+}
+
 /// Wrap an item subwidget with this handle when [DragSortableWrap.useDragHandles]
 /// is true. Taps on other item content will not start a drag.
 class DragSortableHandle extends StatelessWidget {
@@ -436,8 +511,17 @@ class _AnimatedTileState extends State<_AnimatedTile>
   late final AnimationController _controller = AnimationController(vsync: this);
   Offset _offset = Offset.zero;
 
+  Offset get visualOffset =>
+      _offset * (1 - Curves.easeOut.transform(_controller.value));
+
   void animateFrom(Offset offset) {
-    if (offset == Offset.zero) return;
+    if (offset == Offset.zero) {
+      if (_controller.isAnimating) {
+        _offset = Offset.zero;
+        _controller.value = 1;
+      }
+      return;
+    }
     _offset = offset;
     _controller.duration = widget.duration;
     _controller.forward(from: 0);
@@ -450,12 +534,85 @@ class _AnimatedTileState extends State<_AnimatedTile>
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
+  Widget build(BuildContext context) => _AnimatedTranslation(
     animation: _controller,
+    offset: () => visualOffset,
     child: widget.child,
-    builder: (context, child) => Transform.translate(
-      offset: _offset * (1 - Curves.easeOut.transform(_controller.value)),
-      child: child,
-    ),
   );
+}
+
+// Update paint directly on animation ticks without rebuilding item subtrees.
+class _AnimatedTranslation extends SingleChildRenderObjectWidget {
+  const _AnimatedTranslation({
+    required this.animation,
+    required this.offset,
+    required super.child,
+  });
+
+  final Animation<double> animation;
+  final Offset Function() offset;
+
+  @override
+  _RenderAnimatedTranslation createRenderObject(BuildContext context) =>
+      _RenderAnimatedTranslation(animation, offset);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderAnimatedTranslation renderObject,
+  ) {
+    renderObject.offset = offset;
+  }
+}
+
+class _RenderAnimatedTranslation extends RenderProxyBox {
+  _RenderAnimatedTranslation(this.animation, this.offset);
+
+  final Animation<double> animation;
+  Offset Function() offset;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    animation.addListener(_onTick);
+  }
+
+  @override
+  void detach() {
+    animation.removeListener(_onTick);
+    super.detach();
+  }
+
+  void _onTick() {
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset position) {
+    if (child == null) return;
+    final translation = offset();
+    context.paintChild(child!, position + translation);
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final translation = offset();
+    transform.multiply(
+      Matrix4.translationValues(translation.dx, translation.dy, 0),
+    );
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      hitTestChildren(result, position: position);
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      result.addWithPaintOffset(
+        offset: offset(),
+        position: position,
+        hitTest: (result, position) =>
+            super.hitTestChildren(result, position: position),
+      );
 }
