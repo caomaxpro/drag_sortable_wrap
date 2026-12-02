@@ -1,0 +1,14 @@
+name: drag_sortable_wrap
+description: A Flutter widget for dragging arbitrary widgets into order in a wrapping layout.
+version: 0.1.0
+repository: https://github.com/caomaxpro/drag_sortable_wrap
+environment:
+  sdk: '>=3.8.0 <4.0.0'
+  flutter: '>=3.32.0'
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
